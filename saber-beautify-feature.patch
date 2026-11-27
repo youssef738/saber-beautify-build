@@ -1,203 +1,92 @@
-diff --git a/pubspec.yaml b/pubspec.yaml
-index d6388ba..0000000 100644
---- a/pubspec.yaml
-+++ b/pubspec.yaml
-@@ -51,6 +51,10 @@ dependencies:
- 
-   perfect_freehand: ^2.5.1
- 
-+  # Font beautification: on-device handwritten ink recognition + Google Fonts.
-+  google_mlkit_digital_ink_recognition: ^1.0.0
-+  google_fonts: ^9.0.0
+diff --git a/lib/data/prefs.dart b/lib/data/prefs.dart
+index 2aa7648..3f7eee8 100644
+--- a/lib/data/prefs.dart
++++ b/lib/data/prefs.dart
+@@ -195,6 +195,30 @@ class Stows {
+     false,
+     volatile: !_isOnMainIsolate,
+   );
 +
-   path_provider: ^2.0.11
- 
-   flutter_secure_storage: ^11.0.0
-@@ -209,5 +209,5 @@
-   dynamic_yaru:
-     git:
-       url: https://github.com/adil192/dynamic_yaru.git
--      ref: ref!/migrate-to-standalone-material_ui
-+      ref: c0a3a8ff4c07f28454efa4bfde32ea503f95b890
- 
-diff --git a/lib/font_beautify/beautify_fonts.dart b/lib/font_beautify/beautify_fonts.dart
++  // Handwriting beautification (real-time ink-to-text) settings.
++  final beautifyHandwriting = PlainStow<bool>(
++    'beautifyHandwriting',
++    false,
++    volatile: !_isOnMainIsolate,
++  );
++  final beautifyLanguage = PlainStow<String>(
++    'beautifyLanguage',
++    'en-US',
++    volatile: !_isOnMainIsolate,
++  );
++  final beautifyFontFamily = PlainStow<String>(
++    'beautifyFontFamily',
++    'Caveat',
++    volatile: !_isOnMainIsolate,
++  );
++  // JSON list of imported fonts: [{ "family": "...", "path": "..." }]
++  final beautifyImportedFonts = PlainStow<String>(
++    'beautifyImportedFonts',
++    '[]',
++    volatile: !_isOnMainIsolate,
++  );
++
+   final hideFingerDrawingToggle = PlainStow(
+     'hideFingerDrawingToggle',
+     false,
+diff --git a/lib/font_beautify/beautify_engine.dart b/lib/font_beautify/beautify_engine.dart
 new file mode 100644
-index 0000000..0000000
+index 0000000..f3b90c7
 --- /dev/null
-+++ b/lib/font_beautify/beautify_fonts.dart
-@@ -0,0 +1,48 @@
-+import 'package:flutter/material.dart';
-+import 'package:google_fonts/google_fonts.dart';
-+
-+/// Catalog of fonts available for handwriting beautification.
-+/// Arabic fonts support RTL text; Latin fonts support LTR text.
-+class BeautifyFont {
-+  const BeautifyFont(this.displayName, this.family, this.langCode);
-+  final String displayName;
-+  final String family;
-+  final String langCode;
-+
-+  TextStyle style({double fontSize = 24, Color? color}) {
-+    return switch (family) {
-+      'Amiri' => GoogleFonts.amiri(fontSize: fontSize, color: color),
-+      'Tajawal' => GoogleFonts.tajawal(fontSize: fontSize, color: color),
-+      'Cairo' => GoogleFonts.cairo(fontSize: fontSize, color: color),
-+      'ReemKufi' => GoogleFonts.reemKufi(fontSize: fontSize, color: color),
-+      'Caveat' => GoogleFonts.caveat(fontSize: fontSize, color: color),
-+      'PatrickHand' => GoogleFonts.patrickHand(fontSize: fontSize, color: color),
-+      'ShadowsIntoLight' => GoogleFonts.shadowsIntoLight(fontSize: fontSize, color: color),
-+      'PermanentMarker' => GoogleFonts.permanentMarker(fontSize: fontSize, color: color),
-+      _ => TextStyle(fontFamily: family, fontSize: fontSize, color: color),
-+    };
-+  }
-+}
-+
-+/// Static font catalogs and helpers for the beautification feature.
-+class BeautifyFonts {
-+  BeautifyFonts._();
-+
-+  static const arabic = [
-+    BeautifyFont('Amiri', 'Amiri', 'ar'),
-+    BeautifyFont('Tajawal', 'Tajawal', 'ar'),
-+    BeautifyFont('Cairo', 'Cairo', 'ar'),
-+    BeautifyFont('Reem Kufi', 'ReemKufi', 'ar'),
-+  ];
-+
-+  static const latin = [
-+    BeautifyFont('Caveat', 'Caveat', 'en'),
-+    BeautifyFont('Patrick Hand', 'PatrickHand', 'en'),
-+    BeautifyFont('Shadows Into Light', 'ShadowsIntoLight', 'en'),
-+    BeautifyFont('Permanent Marker', 'PermanentMarker', 'en'),
-+  ];
-+
-+  static List<BeautifyFont> forLanguage(String langCode) {
-+    return langCode == 'ar' ? arabic : latin;
-+  }
-+}
-diff --git a/lib/font_beautify/beautify_dialog.dart b/lib/font_beautify/beautify_dialog.dart
-new file mode 100644
-index 0000000..0000000
---- /dev/null
-+++ b/lib/font_beautify/beautify_dialog.dart
-@@ -0,0 +1,362 @@
++++ b/lib/font_beautify/beautify_engine.dart
+@@ -0,0 +1,173 @@
++import 'dart:convert';
 +import 'dart:math' as math;
 +import 'dart:typed_data';
 +import 'dart:ui' as ui;
 +
-+import 'package:flutter/material.dart' hide Ink, Stroke;
++import 'package:flutter/services.dart';
++import 'package:flutter/widgets.dart';
 +import 'package:google_mlkit_digital_ink_recognition/google_mlkit_digital_ink_recognition.dart'
 +    as mlkit;
 +import 'package:saber/components/canvas/_stroke.dart' as saber;
 +
 +import 'beautify_fonts.dart';
 +
-+/// A dialog that recognizes selected handwriting strokes using ML Kit
-+/// Digital Ink Recognition and lets the user review, correct, and
-+/// restyle the recognized text before replacing the original ink.
-+///
-+/// Recognition models are downloaded by ML Kit on demand. Ink is passed
-+/// to the native Digital Ink API as stroke coordinates; it is not
-+/// uploaded by this feature. Arabic and English are selectable per
-+/// selection. Mixed-language selections should be split and processed
-+/// separately for best recognition.
-+class HandwritingBeautifyDialog extends StatefulWidget {
-+  const HandwritingBeautifyDialog({
-+    super.key,
-+    required this.strokes,
-+    required this.selectionBounds,
-+    required this.inkColor,
-+  });
-+
-+  final List<saber.Stroke> strokes;
-+  final Rect selectionBounds;
-+  final Color inkColor;
-+
-+  @override
-+  State<HandwritingBeautifyDialog> createState() =>
-+      _HandwritingBeautifyDialogState();
-+}
-+
-+class _HandwritingBeautifyDialogState
-+    extends State<HandwritingBeautifyDialog> {
-+  final _textController = TextEditingController();
-+  String _languageCode = 'en-US';
-+  String _fontFamily = 'Caveat';
-+  String? _error;
-+  bool _busy = false;
-+  List<mlkit.RecognitionCandidate> _candidates = [];
-+  int _candidateIndex = 0;
-+
-+  bool get _isArabic => _languageCode == 'ar';
-+  TextDirection get _direction =>
-+      _isArabic ? TextDirection.rtl : TextDirection.ltr;
-+
-+  void _onLanguageChanged(String? value) {
-+    if (value == null) return;
-+    setState(() {
-+      _languageCode = value;
-+      _fontFamily = BeautifyFonts.forLanguage(value)[0].family;
-+      _candidates = [];
-+      _error = null;
-+      _textController.clear();
-+    });
-+  }
-+
-+  void _onFontChanged(String? value) {
-+    if (value == null) return;
-+    setState(() => _fontFamily = value);
-+  }
-+
-+  @override
-+  void dispose() {
-+    _textController.dispose();
-+    super.dispose();
-+  }
-+
-+  Future<void> _recognize() async {
-+    setState(() {
-+      _busy = true;
-+      _error = null;
-+      _candidates = [];
-+      _candidateIndex = 0;
-+    });
-+
++/// Recognizes handwritten ink strokes into text using ML Kit Digital Ink
++/// Recognition, and renders the result as a transparent PNG that can replace
++/// the original ink in-place.
++class BeautifyEngine {
++  /// Recognize [strokes] into text for [languageCode] (e.g. "en-US" or "ar").
++  /// Returns an empty string if recognition fails or nothing is found.
++  static Future<String> recognize(
++      List<saber.Stroke> strokes, String languageCode) async {
 +    final modelManager = mlkit.DigitalInkRecognizerModelManager();
-+    mlkit.DigitalInkRecognizer? recognizer;
 +    try {
-+      final isDownloaded = await modelManager.isModelDownloaded(_languageCode);
++      final isDownloaded = await modelManager.isModelDownloaded(languageCode);
 +      if (!isDownloaded) {
-+        final downloaded = await modelManager.downloadModel(
-+          _languageCode,
++        await modelManager.downloadModel(
++          languageCode,
 +          isWifiRequired: false,
 +        );
-+        if (!downloaded) {
-+          throw StateError(
-+              'تعذّر تنزيل نموذج اللغة. / Could not download the language model.');
-+        }
 +      }
 +
-+      recognizer = mlkit.DigitalInkRecognizer(languageCode: _languageCode);
-+      final ink = _toDigitalInk(widget.strokes, widget.selectionBounds);
-+      final results = await recognizer.recognize(ink);
-+      if (results.isEmpty) {
-+        throw StateError(
-+            'لم أتعرف على كلمات واضحة. جرّب تحديد سطر واحد والكتابة بوضوح أكبر. / No clear text was recognized. Try selecting one line and writing more clearly.');
++      final recognizer = mlkit.DigitalInkRecognizer(languageCode: languageCode);
++      try {
++        final ink = _toDigitalInk(strokes);
++        final results = await recognizer.recognize(ink);
++        return results.isEmpty ? '' : results.first.text;
++      } finally {
++        await recognizer.close();
 +      }
-+      if (!mounted) return;
-+      setState(() {
-+        _candidates = results;
-+        _textController.text = results.first.text;
-+      });
-+    } catch (error) {
-+      if (!mounted) return;
-+      setState(() => _error = '$error');
-+    } finally {
-+      await recognizer?.close();
-+      if (mounted) setState(() => _busy = false);
++    } catch (_) {
++      // Beautification is best-effort: on any failure, keep the original ink.
++      return '';
 +    }
 +  }
 +
-+  mlkit.Ink _toDigitalInk(List<saber.Stroke> strokes, Rect bounds) {
++  /// Convert Saber strokes into an ML Kit [mlkit.Ink].
++  static mlkit.Ink _toDigitalInk(List<saber.Stroke> strokes) {
++    final bounds = strokeBounds(strokes);
 +    final inkStrokes = <mlkit.Stroke>[];
 +    var timestamp = 0;
 +    for (final source in strokes) {
@@ -221,385 +110,411 @@ index 0000000..0000000
 +    return mlkit.Ink()..strokes = inkStrokes;
 +  }
 +
-+  void _chooseCandidate(int index) {
-+    setState(() {
-+      _candidateIndex = index;
-+      _textController.text = _candidates[index].text;
-+      _textController.selection = TextSelection.collapsed(
-+        offset: _textController.text.length,
-+      );
-+    });
++  /// Compute the bounding box of [strokes] (with a small padding).
++  static Rect strokeBounds(List<saber.Stroke> strokes) {
++    final allPoints = strokes.expand((stroke) => stroke.points).toList();
++    if (allPoints.isEmpty) return Rect.zero;
++    const padding = 4.0;
++    final minX =
++        allPoints.map((p) => p.x).reduce((a, b) => a < b ? a : b) - padding;
++    final minY =
++        allPoints.map((p) => p.y).reduce((a, b) => a < b ? a : b) - padding;
++    final maxX =
++        allPoints.map((p) => p.x).reduce((a, b) => a > b ? a : b) + padding;
++    final maxY =
++        allPoints.map((p) => p.y).reduce((a, b) => a > b ? a : b) + padding;
++    return Rect.fromLTRB(minX, minY, maxX, maxY);
 +  }
 +
-+  @override
-+  Widget build(BuildContext context) {
-+    final fonts = BeautifyFonts.forLanguage(_languageCode);
-+    return AlertDialog(
-+      title: const Text('تحسين الكتابة / Restyle handwriting'),
-+      content: SizedBox(
-+        width: 420,
-+        child: SingleChildScrollView(
-+          child: Column(
-+            mainAxisSize: MainAxisSize.min,
-+            crossAxisAlignment: CrossAxisAlignment.stretch,
-+            children: [
-+              const Text('اختَر لغة التعرّف / Choose recognition language'),
-+              const SizedBox(height: 8),
-+              DropdownButton<String>(
-+                value: _languageCode,
-+                isExpanded: true,
-+                items: const [
-+                  DropdownMenuItem(value: 'ar', child: Text('العربية')),
-+                  DropdownMenuItem(value: 'en-US', child: Text('English')),
-+                ],
-+                onChanged: _busy ? null : _onLanguageChanged,
-+              ),
-+              const SizedBox(height: 8),
-+              DropdownButton<String>(
-+                value: _fontFamily,
-+                isExpanded: true,
-+                items: fonts
-+                    .map((f) => DropdownMenuItem(
-+                          value: f.family,
-+                          child: Text(f.displayName),
-+                        ))
-+                    .toList(),
-+                onChanged: _busy ? null : _onFontChanged,
-+              ),
-+              const SizedBox(height: 10),
-+              FilledButton.icon(
-+                onPressed: _busy ? null : _recognize,
-+                icon: _busy
-+                    ? const SizedBox.square(
-+                        dimension: 18,
-+                        child: CircularProgressIndicator(strokeWidth: 2),
-+                      )
-+                    : const Icon(Icons.document_scanner_outlined),
-+                label: Text(_busy
-+                    ? 'جارٍ التعرّف… / Recognizing…'
-+                    : 'تعرّف على الكتابة / Recognize handwriting'),
-+              ),
-+              if (_error != null) ...[
-+                const SizedBox(height: 10),
-+                Text(_error!,
-+                    style: TextStyle(
-+                        color: Theme.of(context).colorScheme.error)),
-+              ],
-+              if (_candidates.length > 1) ...[
-+                const SizedBox(height: 12),
-+                const Text('اقتراحات التعرّف / Recognition alternatives'),
-+                Wrap(
-+                  spacing: 8,
-+                  children: List.generate(
-+                      _candidates.length.clamp(0, 4), (index) {
-+                    return ChoiceChip(
-+                      label: Text('${index + 1}'),
-+                      selected: _candidateIndex == index,
-+                      onSelected: (_) => _chooseCandidate(index),
-+                    );
-+                  }),
-+                ),
-+              ],
-+              const SizedBox(height: 12),
-+              TextField(
-+                controller: _textController,
-+                minLines: 1,
-+                maxLines: 5,
-+                textDirection: _direction,
-+                decoration: const InputDecoration(
-+                  labelText:
-+                      'النص بعد التعرّف (يمكن تصحيحه) / Recognized text (editable)',
-+                  border: OutlineInputBorder(),
-+                ),
-+                onChanged: (_) => setState(() {}),
-+              ),
-+              if (_textController.text.isNotEmpty) ...[
-+                const SizedBox(height: 12),
-+                const Text('معاينة النمط / Style preview'),
-+                const SizedBox(height: 4),
-+                Container(
-+                  constraints:
-+                      const BoxConstraints(minHeight: 56, maxHeight: 120),
-+                  alignment: _isArabic
-+                      ? Alignment.centerRight
-+                      : Alignment.centerLeft,
-+                  padding: const EdgeInsets.all(8),
-+                  decoration: BoxDecoration(
-+                    border: Border.all(
-+                        color: Theme.of(context).colorScheme.outlineVariant),
-+                    borderRadius: BorderRadius.circular(8),
-+                  ),
-+                  child: Text(
-+                    _textController.text,
-+                    textDirection: _direction,
-+                    style: BeautifyFont(_fontFamily, _fontFamily,
-+                            _isArabic ? 'ar' : 'en')
-+                        .style(fontSize: 24, color: widget.inkColor),
-+                  ),
-+                ),
-+              ],
-+              const SizedBox(height: 8),
-+              const Text(
-+                'يعمل التعرّف على الجهاز بعد تنزيل نموذج اللغة. الخطوط تُنزّل من Google Fonts عند الحاجة.\nRecognition runs on-device. Fonts are fetched from Google Fonts on demand.',
-+                style: TextStyle(fontSize: 12),
-+              ),
-+            ],
-+          ),
++  /// Render [text] into a transparent PNG sized to fit [targetSize], using
++  /// [fontFamily] and [textDirection]. The text is auto-scaled to fit.
++  static Future<Uint8List> renderTextPng({
++    required String text,
++    required String fontFamily,
++    required TextDirection textDirection,
++    required Color color,
++    required Size targetSize,
++  }) async {
++    final font = BeautifyFont(
++      fontFamily,
++      fontFamily,
++      textDirection == TextDirection.rtl ? 'ar' : 'en',
++    );
++    final width = math.max(24.0, targetSize.width).toDouble();
++    final height = math.max(24.0, targetSize.height).toDouble();
++    const pixelRatio = 3.0;
++    final imageWidth = (width * pixelRatio).ceil().clamp(1, 4096).toInt();
++    final imageHeight = (height * pixelRatio).ceil().clamp(1, 4096).toInt();
++
++    var fontSize = math.min(38.0, math.max(12.0, height * .72)).toDouble();
++    late final TextPainter painter;
++    while (true) {
++      final candidate = TextPainter(
++        text: TextSpan(
++          text: text,
++          style: font.style(fontSize: fontSize, color: color),
 +        ),
++        textDirection: textDirection,
++        textAlign: textDirection == TextDirection.rtl
++            ? TextAlign.right
++            : TextAlign.left,
++      )..layout(maxWidth: math.max(8.0, width - 12).toDouble());
++      if ((candidate.height <= height - 6 && candidate.width <= width - 6) ||
++          fontSize <= 8) {
++        painter = candidate;
++        break;
++      }
++      fontSize -= 1;
++    }
++
++    final recorder = ui.PictureRecorder();
++    final canvas = ui.Canvas(recorder);
++    canvas.scale(pixelRatio);
++    painter.paint(
++      canvas,
++      Offset(
++        math.max(3.0, (width - painter.width) / 2).toDouble(),
++        math.max(3.0, (height - painter.height) / 2).toDouble(),
 +      ),
-+      actions: [
-+        TextButton(
-+          onPressed: _busy ? null : () => Navigator.pop(context),
-+          child: const Text('إلغاء / Cancel'),
-+        ),
-+        FilledButton(
-+          onPressed: _textController.text.trim().isEmpty || _busy
-+              ? null
-+              : () => Navigator.pop(
-+                    context,
-+                    HandwritingBeautifyResult(
-+                      text: _textController.text.trim(),
-+                      fontFamily: _fontFamily,
-+                      textDirection: _direction,
-+                    ),
-+                  ),
-+          child: const Text('استبدال التحديد / Replace selection'),
-+        ),
-+      ],
++    );
++    final picture = recorder.endRecording();
++    final image = await picture.toImage(imageWidth, imageHeight);
++    final data = await image.toByteData(format: ui.ImageByteFormat.png);
++    image.dispose();
++    picture.dispose();
++    if (data == null) throw StateError('Could not render the restyled text.');
++    return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
++  }
++
++  /// Register an imported font at runtime so it can be used by family name.
++  static Future<void> registerFont(String family, Uint8List bytes) async {
++    final loader = FontLoader(family);
++    loader.addFont(ByteData.sublistView(bytes));
++    await loader.load();
++  }
++
++  /// Parse the stored JSON list of imported fonts.
++  static List<Map<String, String>> parseImportedFonts(String json) {
++    if (json.trim().isEmpty) return [];
++    try {
++      final decoded = jsonDecode(json);
++      if (decoded is List) {
++        return decoded
++            .whereType<Map>()
++            .map((e) => e.map((k, v) => MapEntry(k.toString(), v.toString())))
++            .toList(growable: false);
++      }
++    } catch (_) {}
++    return [];
++  }
++
++  /// Encode a list of imported fonts to the stored JSON string.
++  static String encodeImportedFonts(List<Map<String, String>> fonts) =>
++      jsonEncode(fonts);
++}
+diff --git a/lib/font_beautify/beautify_fonts.dart b/lib/font_beautify/beautify_fonts.dart
+new file mode 100644
+index 0000000..b60d169
+--- /dev/null
++++ b/lib/font_beautify/beautify_fonts.dart
+@@ -0,0 +1,83 @@
++import 'package:flutter/material.dart';
++import 'package:google_fonts/google_fonts.dart';
++
++/// A handwriting-style font used for rendering beautified text.
++class BeautifyFont {
++  const BeautifyFont(this.family, this.displayName, this.language);
++
++  /// The font family name, e.g. "Caveat". Must match a Google Fonts family
++  /// (or a runtime-registered imported font).
++  final String family;
++
++  /// A human-readable label shown in the settings list.
++  final String displayName;
++
++  /// The script this font is best suited for: "ar" or "en".
++  final String language;
++
++  TextStyle style({
++    double fontSize = 24,
++    Color? color,
++    double? height,
++    FontWeight weight = FontWeight.w400,
++  }) {
++    return _baseStyle().copyWith(
++      fontSize: fontSize,
++      color: color,
++      height: height,
++      fontWeight: weight,
 +    );
 +  }
-+}
 +
-+class HandwritingBeautifyResult {
-+  const HandwritingBeautifyResult({
-+    required this.text,
-+    required this.fontFamily,
-+    required this.textDirection,
-+  });
-+
-+  final String text;
-+  final String fontFamily;
-+  final TextDirection textDirection;
-+}
-+
-+/// Renders a corrected transcript in a readable handwriting-style font.
-+/// The result is a transparent PNG placed over the selected ink; original
-+/// ink remains recoverable through Saber undo history.
-+Future<Uint8List> renderBeautifiedTextPng({
-+  required String text,
-+  required String fontFamily,
-+  required TextDirection textDirection,
-+  required Color color,
-+  required Size targetSize,
-+}) async {
-+  final font = BeautifyFont(
-+    fontFamily,
-+    fontFamily,
-+    textDirection == TextDirection.rtl ? 'ar' : 'en',
-+  );
-+  final width = math.max(24.0, targetSize.width).toDouble();
-+  final height = math.max(24.0, targetSize.height).toDouble();
-+  const pixelRatio = 3.0;
-+  final imageWidth = (width * pixelRatio).ceil().clamp(1, 4096).toInt();
-+  final imageHeight = (height * pixelRatio).ceil().clamp(1, 4096).toInt();
-+
-+  var fontSize = math.min(38.0, math.max(12.0, height * .72)).toDouble();
-+  late final TextPainter painter;
-+  while (true) {
-+    final candidate = TextPainter(
-+      text: TextSpan(
-+        text: text,
-+        style: font.style(fontSize: fontSize, color: color),
-+      ),
-+      textDirection: textDirection,
-+      textAlign: textDirection == TextDirection.rtl
-+          ? TextAlign.right
-+          : TextAlign.left,
-+    )..layout(maxWidth: math.max(8.0, width - 12).toDouble());
-+    if ((candidate.height <= height - 6 && candidate.width <= width - 6) ||
-+        fontSize <= 8) {
-+      painter = candidate;
-+      break;
++  /// Resolves the family to a Google Fonts style so the font is loaded and
++  /// registered. Falls back to the default text style for unknown families
++  /// (e.g. imported fonts registered at runtime).
++  TextStyle _baseStyle() {
++    switch (family) {
++      case 'Amiri':
++        return GoogleFonts.amiri();
++      case 'Tajawal':
++        return GoogleFonts.tajawal();
++      case 'Cairo':
++        return GoogleFonts.cairo();
++      case 'Reem Kufi':
++        return GoogleFonts.reemKufi();
++      case 'Caveat':
++        return GoogleFonts.caveat();
++      case 'Patrick Hand':
++        return GoogleFonts.patrickHand();
++      case 'Shadows Into Light':
++        return GoogleFonts.shadowsIntoLight();
++      case 'Permanent Marker':
++        return GoogleFonts.permanentMarker();
++      default:
++        return const TextStyle();
 +    }
-+    fontSize -= 1;
++  }
++}
++
++/// Catalog of built-in beautification fonts.
++class BeautifyFonts {
++  static const arabic = <BeautifyFont>[
++    const BeautifyFont('Amiri', 'Amiri', 'ar'),
++    const BeautifyFont('Tajawal', 'Tajawal', 'ar'),
++    const BeautifyFont('Cairo', 'Cairo', 'ar'),
++    const BeautifyFont('Reem Kufi', 'Reem Kufi', 'ar'),
++  ];
++
++  static const latin = <BeautifyFont>[
++    const BeautifyFont('Caveat', 'Caveat', 'en'),
++    const BeautifyFont('Patrick Hand', 'Patrick Hand', 'en'),
++    const BeautifyFont('Shadows Into Light', 'Shadows Into Light', 'en'),
++    const BeautifyFont('Permanent Marker', 'Permanent Marker', 'en'),
++  ];
++
++  /// Fonts suggested for a recognition language.
++  static List<BeautifyFont> forLanguage(String languageCode) {
++    if (languageCode.startsWith('ar')) return arabic;
++    return latin;
 +  }
 +
-+  final recorder = ui.PictureRecorder();
-+  final canvas = ui.Canvas(recorder);
-+  canvas.scale(pixelRatio);
-+  painter.paint(
-+    canvas,
-+    Offset(
-+      math.max(3.0, (width - painter.width) / 2).toDouble(),
-+      math.max(3.0, (height - painter.height) / 2).toDouble(),
-+    ),
-+  );
-+  final picture = recorder.endRecording();
-+  final image = await picture.toImage(imageWidth, imageHeight);
-+  final data = await image.toByteData(format: ui.ImageByteFormat.png);
-+  image.dispose();
-+  picture.dispose();
-+  if (data == null) throw StateError('Could not render the restyled text.');
-+  return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
++  /// All built-in fonts.
++  static List<BeautifyFont> all() => [...arabic, ...latin];
 +}
-diff --git a/lib/components/toolbar/selection_bar.dart b/lib/components/toolbar/selection_bar.dart
-index 0d97a64..0000000 100644
---- a/lib/components/toolbar/selection_bar.dart
-+++ b/lib/components/toolbar/selection_bar.dart
-@@ -6,11 +6,13 @@ import 'package:saber/i18n/strings.g.dart';
- class SelectionBar extends StatelessWidget {
-   final VoidCallback duplicateSelection;
-   final VoidCallback deleteSelection;
-+  final VoidCallback beautifySelection;
- 
-   const new({
-     super.key,
-     required this.duplicateSelection,
-     required this.deleteSelection,
-+    required this.beautifySelection,
-   });
- 
-   @override
-@@ -31,6 +33,19 @@ class SelectionBar extends StatelessWidget {
-             cupertinoIcon: CupertinoIcons.doc_on_clipboard,
-           ),
-         ),
-+        IconButton(
-+          onPressed: beautifySelection,
-+          style: TextButton.styleFrom(
-+            foregroundColor: ColorScheme.of(context).secondary,
-+            backgroundColor: Colors.transparent,
-+            shape: const CircleBorder(),
-+          ),
-+          tooltip: 'Beautify handwriting / تحسين الخط',
-+          icon: const AdaptiveIcon(
-+            icon: Icons.auto_fix_high,
-+            cupertinoIcon: CupertinoIcons.paintbrush,
-+          ),
-+        ),
-         IconButton(
-           onPressed: deleteSelection,
-           style: TextButton.styleFrom(
-diff --git a/lib/components/toolbar/toolbar.dart b/lib/components/toolbar/toolbar.dart
-index a83b2b1..0000000 100644
---- a/lib/components/toolbar/toolbar.dart
-+++ b/lib/components/toolbar/toolbar.dart
-@@ -48,6 +48,7 @@ class Toolbar extends StatefulWidget {
-     required this.paste,
-     required this.duplicateSelection,
-     required this.deleteSelection,
-+    required this.beautifySelection,
-     required this.exportAsSba,
-     required this.exportAsPdf,
-     required this.exportAsPng,
-@@ -76,6 +77,7 @@ class Toolbar extends StatefulWidget {
- 
-   final VoidCallback duplicateSelection;
-   final VoidCallback deleteSelection;
-+  final VoidCallback beautifySelection;
- 
-   final Future Function(BuildContext)? exportAsSba;
-   final Future Function(BuildContext)? exportAsPdf;
-@@ -246,6 +248,7 @@ class _ToolbarState extends State<Toolbar> {
-               .select => SelectionBar(
-                 duplicateSelection: widget.duplicateSelection,
-                 deleteSelection: widget.deleteSelection,
-+                beautifySelection: widget.beautifySelection,
-               ),
-             },
-           );
 diff --git a/lib/pages/editor/editor.dart b/lib/pages/editor/editor.dart
-index 0331164..0000000 100644
+index 0331164..a390e29 100644
 --- a/lib/pages/editor/editor.dart
 +++ b/lib/pages/editor/editor.dart
-@@ -30,6 +30,7 @@ import 'package:saber/components/theming/saber_theme.dart';
- import 'package:saber/components/toolbar/color_bar.dart';
- import 'package:saber/components/toolbar/editor_bottom_sheet.dart';
- import 'package:saber/components/toolbar/editor_page_manager.dart';
-+import 'package:saber/font_beautify/beautify_dialog.dart';
- import 'package:saber/components/toolbar/toolbar.dart';
- import 'package:saber/data/editor/editor_core_info.dart';
- import 'package:saber/data/editor/editor_exporter.dart';
-@@ -842,6 +843,73 @@ class EditorState extends State<Editor> {
-     if (mounted) setState(() {});
+@@ -36,6 +36,7 @@ import 'package:saber/data/editor/editor_exporter.dart';
+ import 'package:saber/data/editor/editor_history.dart';
+ import 'package:saber/data/editor/page.dart';
+ import 'package:saber/data/extensions/change_notifier_extensions.dart';
++import 'package:saber/font_beautify/beautify_engine.dart';
+ import 'package:saber/data/extensions/matrix4_extensions.dart';
+ import 'package:saber/data/file_manager/file_manager.dart';
+ import 'package:saber/data/nextcloud/saber_syncer.dart';
+@@ -707,6 +708,56 @@ class EditorState extends State<Editor> {
+     return true;
    }
-
-+  Future<void> beautifySelectedHandwriting() async {
-+    if (coreInfo.readOnly || currentTool is! Select) return;
-+    final select = currentTool as Select;
-+    if (!select.doneSelecting || select.selectResult.strokes.isEmpty) return;
+ 
++  /// If handwriting beautification is enabled, recognize [stroke] and replace
++  /// it with rendered text in-place. Best-effort: on any failure the original
++  /// stroke is left untouched.
++  Future<void> _beautifyStroke(Page page, Stroke stroke) async {
++    try {
++      final languageCode = stows.beautifyLanguage.value;
++      final text = await BeautifyEngine.recognize([stroke], languageCode);
++      if (text.trim().isEmpty) return;
 +
-+    final sourceStrokes = List<Stroke>.from(select.selectResult.strokes);
-+    final pageIndex = select.selectResult.pageIndex;
-+    final page = coreInfo.pages[pageIndex];
-+    final allPoints = sourceStrokes.expand((stroke) => stroke.points).toList();
-+    if (allPoints.isEmpty) return;
++      final bounds = BeautifyEngine.strokeBounds([stroke]);
++      if (bounds.isEmpty) return;
++      final isArabic = languageCode.startsWith('ar');
++      final direction =
++          isArabic ? TextDirection.rtl : TextDirection.ltr;
 +
-+    final minX = allPoints.map((point) => point.x).reduce((a, b) => a < b ? a : b);
-+    final minY = allPoints.map((point) => point.y).reduce((a, b) => a < b ? a : b);
-+    final maxX = allPoints.map((point) => point.x).reduce((a, b) => a > b ? a : b);
-+    final maxY = allPoints.map((point) => point.y).reduce((a, b) => a > b ? a : b);
-+    const padding = 4.0;
-+    final bounds = Rect.fromLTRB(minX - padding, minY - padding, maxX + padding, maxY + padding);
++      final pngBytes = await BeautifyEngine.renderTextPng(
++        text: text,
++        fontFamily: stows.beautifyFontFamily.value,
++        textDirection: direction,
++        color: stroke.color,
++        targetSize: bounds.size,
++      );
 +
-+    final inkColor = sourceStrokes.first.color;
-+
-+    final result = await showDialog<HandwritingBeautifyResult>(
-+      context: context,
-+      builder: (context) => HandwritingBeautifyDialog(
-+        strokes: sourceStrokes,
-+        selectionBounds: bounds,
-+        inkColor: inkColor,
-+      ),
-+    );
-+    if (result == null) return;
-+
-+    final pngBytes = await renderBeautifiedTextPng(
-+      text: result.text,
-+      fontFamily: result.fontFamily,
-+      textDirection: result.textDirection,
-+      color: inkColor,
-+      targetSize: bounds.size,
-+    );
-+
-+    setState(() {
-+      for (final stroke in select.selectResult.strokes) {
++      if (!mounted) return;
++      setState(() {
 +        page.strokes.remove(stroke);
-+      }
-+
-+      final image = PngEditorImage(
-+        id: coreInfo.nextImageId++,
-+        extension: '.png',
-+        imageProvider: MemoryImage(pngBytes),
-+        pageIndex: pageIndex,
-+        pageSize: page.size,
-+        onMoveImage: onMoveImage,
-+        onDeleteImage: onDeleteImage,
-+        onMiscChange: autosaveAfterDelay,
-+        onLoad: () => setState(() {}),
-+        assetCache: coreInfo.assetCache,
-+      );
-+      page.images.add(image);
-+
-+      select.unselect();
-+
-+      history.recordChange(
-+        HistoricDelete(strokes: sourceStrokes, images: const []),
-+      );
-+
-+      autosaveAfterDelay();
-+    });
++        final image = PngEditorImage(
++          id: coreInfo.nextImageId++,
++          extension: '.png',
++          imageProvider: MemoryImage(pngBytes),
++          pageIndex: stroke.pageIndex,
++          pageSize: page.size,
++          dstRect: bounds,
++          naturalSize: bounds.size,
++          onMoveImage: onMoveImage,
++          onDeleteImage: onDeleteImage,
++          onMiscChange: autosaveAfterDelay,
++          onLoad: () => setState(() {}),
++          assetCache: coreInfo.assetCache,
++        );
++        page.images.add(image);
++        history.recordChange(HistoricDelete(strokes: [stroke], images: const []));
++        history.recordChange(HistoricAdd(strokes: const [], images: [image]));
++        autosaveAfterDelay();
++      });
++    } catch (_) {
++      // Beautification is best-effort; keep the original stroke on failure.
++    }
 +  }
 +
-   void onMoveImage(EditorImage image, Rect offset) {
-     history.recordChange(
-       HistoricMove(
-@@ -1590,6 +1658,7 @@ class EditorState extends State<Editor> {
-               autosaveAfterDelay();
-             });
-           },
-+          beautifySelection: beautifySelectedHandwriting,
-           setColor: (color) {
-             setState(() {
-               updateColorBar(color);
-
+   void selectionOffsetPage(Select select, int pageOffset) {
+     final int oldPage = select.selectResult.pageIndex;
+     final int newPage = select.selectResult.pageIndex + pageOffset;
+@@ -750,6 +801,9 @@ class EditorState extends State<Editor> {
+ 
+         createPage(newStroke.pageIndex);
+         page.insertStroke(newStroke);
++        if (stows.beautifyHandwriting.value) {
++          _beautifyStroke(page, newStroke);
++        }
+         history.recordChange(HistoricAdd(strokes: [newStroke], images: []));
+       } else if (currentTool is Eraser) {
+         final erased = (currentTool as Eraser).onDragEnd();
+diff --git a/lib/pages/home/settings.dart b/lib/pages/home/settings.dart
+index 61c77ff..04a631e 100644
+--- a/lib/pages/home/settings.dart
++++ b/lib/pages/home/settings.dart
+@@ -2,6 +2,7 @@ import 'dart:io';
+ 
+ import 'package:collapsible/collapsible.dart';
+ import 'package:cupertino_ui/cupertino_ui.dart';
++import 'package:file_picker/file_picker.dart';
+ import 'package:flutter/foundation.dart';
+ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
+ import 'package:go_router/go_router.dart';
+@@ -30,6 +31,8 @@ import 'package:saber/data/prefs.dart';
+ import 'package:saber/data/routes.dart';
+ import 'package:saber/data/sentry/sentry_init.dart';
+ import 'package:saber/data/tools/shape_pen.dart';
++import 'package:saber/font_beautify/beautify_engine.dart';
++import 'package:saber/font_beautify/beautify_fonts.dart';
+ import 'package:saber/i18n/strings.g.dart';
+ import 'package:stow/stow.dart';
+ 
+@@ -109,6 +112,27 @@ class _SettingsPageState extends State<SettingsPage> {
+     setState(() {});
+   }
+ 
++  /// Import a .ttf/.otf font file, register it at runtime, and remember it.
++  Future<void> _importBeautifyFont() async {
++    final result = await FilePicker.platform.pickFiles(
++      type: FileType.custom,
++      allowedExtensions: const ['ttf', 'otf'],
++    );
++    if (result == null || result.files.isEmpty) return;
++    final file = result.files.first;
++    final bytes = await file.bytes;
++    if (bytes == null || bytes.isEmpty) return;
++    final family = file.name.replaceAll(RegExp(r'\.(ttf|otf)$'), '');
++    if (family.isEmpty) return;
++    await BeautifyEngine.registerFont(family, bytes);
++    final imported = BeautifyEngine.parseImportedFonts(
++        stows.beautifyImportedFonts.value);
++    imported.add({'family': family, 'path': file.path ?? ''});
++    stows.beautifyImportedFonts.value =
++        BeautifyEngine.encodeImportedFonts(imported);
++    setState(() {});
++  }
++
+   // In tests, pretend the current platform is the defaultTargetPlatform
+   bool get usesCupertinoByDefault =>
+       switch (isThisATest ? platform : defaultTargetPlatform) {
+@@ -366,6 +390,64 @@ class _SettingsPageState extends State<SettingsPage> {
+                   icon: FontAwesomeIcons.eraser,
+                   pref: stows.disableEraserAfterUse,
+                 ),
++                SettingsSubtitle(
++                    subtitle: 'تحسين الكتابة / Handwriting Beautification'),
++                SettingsSwitch(
++                  title: 'تفعيل تحسين الكتابة / Enable handwriting beautification',
++                  subtitle:
++                      'تحوّل الكتابة اليدوية إلى نص محسن تلقائياً وقت الكتابة.\nConverts handwriting to clean text automatically as you write.',
++                  icon: Icons.auto_fix_high,
++                  pref: stows.beautifyHandwriting,
++                ),
++                ValueListenableBuilder(
++                  valueListenable: stows.beautifyHandwriting,
++                  builder: (context, enabled, _) {
++                    final fontOptions = <ToggleButtonsOption<String>>[
++                      for (final f in BeautifyFonts.all())
++                        ToggleButtonsOption(f.family, Text(f.displayName)),
++                      for (final imported
++                          in BeautifyEngine.parseImportedFonts(
++                              stows.beautifyImportedFonts.value))
++                        ToggleButtonsOption(
++                            imported['family'] ?? '',
++                            Text(imported['family'] ?? '')),
++                    ];
++                    return Collapsible(
++                      collapsed: !enabled,
++                      axis: CollapsibleAxis.vertical,
++                      child: Column(
++                        children: [
++                          SettingsDropdown<String>(
++                            title: 'لغة التعرّف / Recognition language',
++                            subtitle:
++                                'اللغة اللي بيتعرّف عليها الكتابة.\nThe language used for recognition.',
++                            icon: Icons.translate,
++                            pref: stows.beautifyLanguage,
++                            options: const [
++                              ToggleButtonsOption('ar', Text('العربية')),
++                              ToggleButtonsOption('en-US', Text('English')),
++                            ],
++                          ),
++                          SettingsDropdown<String>(
++                            title: 'الخط / Font',
++                            subtitle:
++                                'الخط المستخدم للنص المحسن.\nThe font used for the beautified text.',
++                            icon: Icons.format_size,
++                            pref: stows.beautifyFontFamily,
++                            options: fontOptions,
++                          ),
++                          SettingsButton(
++                            title: 'استيراد خط / Import font',
++                            subtitle:
++                                'استورد ملف .ttf أو .otf وأضفه للقائمة.\nImport a .ttf/.otf file and add it to the list.',
++                            icon: Icons.add,
++                            onPressed: enabled ? _importBeautifyFont : null,
++                          ),
++                        ],
++                      ),
++                    );
++                  },
++                ),
+                 ValueListenableBuilder(
+                   valueListenable: stows.hideFingerDrawingToggle,
+                   builder: (context, _, _) {
+diff --git a/pubspec.yaml b/pubspec.yaml
+index d6388ba..6634bf5 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -51,6 +51,10 @@ dependencies:
+ 
+   perfect_freehand: ^2.5.1
+ 
++  # Font beautification: on-device handwritten ink recognition + Google Fonts.
++  google_mlkit_digital_ink_recognition: ^1.0.0
++  google_fonts: ^9.0.0
++
+   path_provider: ^2.0.11
+ 
+   flutter_secure_storage: ^11.0.0
+@@ -205,7 +209,7 @@ dependency_overrides:
+   dynamic_yaru:
+     git:
+       url: https://github.com/adil192/dynamic_yaru.git
+-      ref: ref!/migrate-to-standalone-material_ui
++      ref: c0a3a8ff4c07f28454efa4bfde32ea503f95b890
+ 
+   # material_ui support: no pull request yet
+   flutter_quill:
