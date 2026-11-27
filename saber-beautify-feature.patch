@@ -302,7 +302,7 @@ index 0000000..b60d169
 +  static List<BeautifyFont> all() => [...arabic, ...latin];
 +}
 diff --git a/lib/pages/editor/editor.dart b/lib/pages/editor/editor.dart
-index 0331164..d48821f 100644
+index 0331164..57ab504 100644
 --- a/lib/pages/editor/editor.dart
 +++ b/lib/pages/editor/editor.dart
 @@ -36,6 +36,7 @@ import 'package:saber/data/editor/editor_exporter.dart';
@@ -313,72 +313,125 @@ index 0331164..d48821f 100644
  import 'package:saber/data/extensions/matrix4_extensions.dart';
  import 'package:saber/data/file_manager/file_manager.dart';
  import 'package:saber/data/nextcloud/saber_syncer.dart';
-@@ -707,6 +708,55 @@ class EditorState extends State<Editor> {
+@@ -169,6 +170,10 @@ class EditorState extends State<Editor> {
+   var lastSeenPointerCount = 0;
+   Timer? _lastSeenPointerCountTimer;
+ 
++  /// Pending strokes waiting for the beautification debounce timer.
++  Timer? _beautifyTimer;
++  final List<(EditorPage, Stroke)> _pendingBeautify = [];
++
+   ValueNotifier<QuillStruct?> quillFocus = ValueNotifier(null);
+ 
+   /// The last non-Eraser [currentTool] value.
+@@ -707,6 +712,88 @@ class EditorState extends State<Editor> {
      return true;
    }
  
-+  /// If handwriting beautification is enabled, recognize [stroke] and replace
-+  /// it with rendered text in-place. Best-effort: on any failure the original
-+  /// stroke is left untouched.
-+  Future<void> _beautifyStroke(EditorPage page, Stroke stroke) async {
++  /// Queue a freshly-drawn stroke for beautification. Strokes are grouped and
++  /// processed together after the user pauses (debounce), so multi-stroke
++  /// words and dots are recognized as one unit instead of per-stroke.
++  void _queueBeautify(EditorPage page, Stroke stroke) {
++    _pendingBeautify.add((page, stroke));
++    _beautifyTimer?.cancel();
++    _beautifyTimer =
++        Timer(const Duration(milliseconds: 700), _runBeautify);
++  }
++
++  /// Process all queued strokes: recognize each page's strokes together and
++  /// replace the ink with rendered text in-place. Best-effort: on any failure
++  /// the original strokes are left untouched.
++  Future<void> _runBeautify() async {
++    final pending = _pendingBeautify.toList();
++    _pendingBeautify.clear();
++    if (pending.isEmpty) return;
++
 +    try {
 +      final languageCode = stows.beautifyLanguage.value;
-+      final text = await BeautifyEngine.recognize([stroke], languageCode);
-+      if (text.trim().isEmpty) return;
-+
-+      final bounds = BeautifyEngine.strokeBounds([stroke]);
-+      if (bounds.isEmpty) return;
 +      final isArabic = languageCode.startsWith('ar');
 +      final direction = isArabic ? TextDirection.rtl : TextDirection.ltr;
++      final fontFamily = stows.beautifyFontFamily.value;
 +
-+      final pngBytes = await BeautifyEngine.renderTextPng(
-+        text: text,
-+        fontFamily: stows.beautifyFontFamily.value,
-+        textDirection: direction,
-+        color: stroke.color,
-+        targetSize: bounds.size,
-+      );
++      // Group strokes by page so a word spread across strokes is recognized
++      // together as one unit.
++      final byPage = <int, List<Stroke>>{};
++      for (final (_, stroke) in pending) {
++        byPage.putIfAbsent(stroke.pageIndex, () => []).add(stroke);
++      }
 +
-+      if (!mounted) return;
-+      setState(() {
-+        page.strokes.remove(stroke);
-+        final image = PngEditorImage(
-+          id: coreInfo.nextImageId++,
-+          extension: '.png',
-+          imageProvider: MemoryImage(pngBytes),
-+          pageIndex: stroke.pageIndex,
-+          pageSize: page.size,
-+          dstRect: bounds,
-+          naturalSize: bounds.size,
-+          onMoveImage: onMoveImage,
-+          onDeleteImage: onDeleteImage,
-+          onMiscChange: autosaveAfterDelay,
-+          onLoad: () => setState(() {}),
-+          assetCache: coreInfo.assetCache,
++      for (final entry in byPage.entries) {
++        final pageIndex = entry.key;
++        final strokes = entry.value;
++        if (pageIndex < 0 || pageIndex >= coreInfo.pages.length) continue;
++
++        final text = await BeautifyEngine.recognize(strokes, languageCode);
++        if (text.trim().isEmpty) continue;
++
++        final bounds = BeautifyEngine.strokeBounds(strokes);
++        if (bounds.isEmpty) continue;
++        final inkColor = strokes.first.color;
++
++        final pngBytes = await BeautifyEngine.renderTextPng(
++          text: text,
++          fontFamily: fontFamily,
++          textDirection: direction,
++          color: inkColor,
++          targetSize: bounds.size,
 +        );
-+        page.images.add(image);
-+        history.recordChange(HistoricDelete(strokes: [stroke], images: const []));
-+        history.recordChange(HistoricAdd(strokes: const [], images: [image]));
-+        autosaveAfterDelay();
-+      });
++
++        if (!mounted) return;
++        setState(() {
++          final page = coreInfo.pages[pageIndex];
++          for (final stroke in strokes) {
++            page.strokes.remove(stroke);
++          }
++          final image = PngEditorImage(
++            id: coreInfo.nextImageId++,
++            extension: '.png',
++            imageProvider: MemoryImage(pngBytes),
++            pageIndex: pageIndex,
++            pageSize: page.size,
++            dstRect: bounds,
++            naturalSize: bounds.size,
++            onMoveImage: onMoveImage,
++            onDeleteImage: onDeleteImage,
++            onMiscChange: autosaveAfterDelay,
++            onLoad: () => setState(() {}),
++            assetCache: coreInfo.assetCache,
++          );
++          page.images.add(image);
++          history.recordChange(HistoricDelete(strokes: strokes, images: const []));
++          history.recordChange(HistoricAdd(strokes: const [], images: [image]));
++          autosaveAfterDelay();
++        });
++      }
 +    } catch (_) {
-+      // Beautification is best-effort; keep the original stroke on failure.
++      // Beautification is best-effort; keep the original strokes on failure.
 +    }
 +  }
 +
    void selectionOffsetPage(Select select, int pageOffset) {
      final int oldPage = select.selectResult.pageIndex;
      final int newPage = select.selectResult.pageIndex + pageOffset;
-@@ -750,6 +800,9 @@ class EditorState extends State<Editor> {
+@@ -750,6 +837,9 @@ class EditorState extends State<Editor> {
  
          createPage(newStroke.pageIndex);
          page.insertStroke(newStroke);
 +        if (stows.beautifyHandwriting.value) {
-+          _beautifyStroke(page, newStroke);
++          _queueBeautify(page, newStroke);
 +        }
          history.recordChange(HistoricAdd(strokes: [newStroke], images: []));
        } else if (currentTool is Eraser) {
          final erased = (currentTool as Eraser).onDragEnd();
+@@ -2108,6 +2198,8 @@ class EditorState extends State<Editor> {
+     _delayedSaveTimer?.cancel();
+     _watchServerTimer?.cancel();
+     _lastSeenPointerCountTimer?.cancel();
++    _beautifyTimer?.cancel();
++    _pendingBeautify.clear();
+ 
+     _removeKeybindings();
+ 
 diff --git a/lib/pages/home/settings.dart b/lib/pages/home/settings.dart
 index 61c77ff..df5306c 100644
 --- a/lib/pages/home/settings.dart
