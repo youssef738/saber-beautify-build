@@ -505,15 +505,7 @@ diff --git a/lib/pages/editor/editor.dart b/lib/pages/editor/editor.dart
 index 0331164..0000000 100644
 --- a/lib/pages/editor/editor.dart
 +++ b/lib/pages/editor/editor.dart
-@@ -1,6 +1,7 @@
- import 'dart:async';
- import 'dart:convert';
- import 'dart:io';
-+import 'dart:math' as math;
- import 'dart:typed_data';
- 
- import 'package:collapsible/collapsible.dart';
-@@ -30,6 +31,7 @@ import 'package:saber/components/theming/saber_theme.dart';
+@@ -30,6 +30,7 @@ import 'package:saber/components/theming/saber_theme.dart';
  import 'package:saber/components/toolbar/color_bar.dart';
  import 'package:saber/components/toolbar/editor_bottom_sheet.dart';
  import 'package:saber/components/toolbar/editor_page_manager.dart';
@@ -521,10 +513,10 @@ index 0331164..0000000 100644
  import 'package:saber/components/toolbar/toolbar.dart';
  import 'package:saber/data/editor/editor_core_info.dart';
  import 'package:saber/data/editor/editor_exporter.dart';
-@@ -842,6 +844,96 @@ class EditorState extends State<Editor> {
+@@ -842,6 +843,73 @@ class EditorState extends State<Editor> {
      if (mounted) setState(() {});
    }
- 
+
 +  Future<void> beautifySelectedHandwriting() async {
 +    if (coreInfo.readOnly || currentTool is! Select) return;
 +    final select = currentTool as Select;
@@ -541,4 +533,65 @@ index 0331164..0000000 100644
 +    final maxX = allPoints.map((point) => point.x).reduce((a, b) => a > b ? a : b);
 +    final maxY = allPoints.map((point) => point.y).reduce((a, b) => a > b ? a : b);
 +    const padding = 4.0;
-+    final bounds = Rect.fromLTRB(
++    final bounds = Rect.fromLTRB(minX - padding, minY - padding, maxX + padding, maxY + padding);
++
++    final inkColor = sourceStrokes.first.color;
++
++    final result = await showDialog<HandwritingBeautifyResult>(
++      context: context,
++      builder: (context) => HandwritingBeautifyDialog(
++        strokes: sourceStrokes,
++        selectionBounds: bounds,
++        inkColor: inkColor,
++      ),
++    );
++    if (result == null) return;
++
++    final pngBytes = await renderBeautifiedTextPng(
++      text: result.text,
++      fontFamily: result.fontFamily,
++      textDirection: result.textDirection,
++      color: inkColor,
++      targetSize: bounds.size,
++    );
++
++    setState(() {
++      for (final stroke in select.selectResult.strokes) {
++        page.strokes.remove(stroke);
++      }
++
++      final image = PngEditorImage(
++        id: coreInfo.nextImageId++,
++        extension: '.png',
++        imageProvider: MemoryImage(pngBytes),
++        pageIndex: pageIndex,
++        pageSize: page.size,
++        onMoveImage: onMoveImage,
++        onDeleteImage: onDeleteImage,
++        onMiscChange: autosaveAfterDelay,
++        onLoad: () => setState(() {}),
++        assetCache: coreInfo.assetCache,
++      );
++      page.images.add(image);
++
++      select.unselect();
++
++      history.recordChange(
++        HistoricDelete(strokes: sourceStrokes, images: const []),
++      );
++
++      autosaveAfterDelay();
++    });
++  }
++
+   void onMoveImage(EditorImage image, Rect offset) {
+     history.recordChange(
+       HistoricMove(
+@@ -1590,6 +1658,7 @@ class EditorState extends State<Editor> {
+               autosaveAfterDelay();
+             });
+           },
++          beautifySelection: beautifySelectedHandwriting,
+           setColor: (color) {
+             setState(() {
+               updateColorBar(color);
