@@ -2,7 +2,7 @@ diff --git a/pubspec.yaml b/pubspec.yaml
 index d6388ba..0000000 100644
 --- a/pubspec.yaml
 +++ b/pubspec.yaml
-@@ -51,6 +51,9 @@ dependencies:
+@@ -51,6 +51,10 @@ dependencies:
  
    perfect_freehand: ^2.5.1
  
@@ -72,7 +72,7 @@ new file mode 100644
 index 0000000..0000000
 --- /dev/null
 +++ b/lib/font_beautify/beautify_dialog.dart
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,362 @@
 +import 'dart:math' as math;
 +import 'dart:typed_data';
 +import 'dart:ui' as ui;
