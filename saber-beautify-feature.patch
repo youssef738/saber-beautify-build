@@ -35,7 +35,7 @@ index 2aa7648..3f7eee8 100644
      false,
 diff --git a/lib/font_beautify/beautify_engine.dart b/lib/font_beautify/beautify_engine.dart
 new file mode 100644
-index 0000000..f3b90c7
+index 0000000..7b36b2e
 --- /dev/null
 +++ b/lib/font_beautify/beautify_engine.dart
 @@ -0,0 +1,173 @@
@@ -189,7 +189,7 @@ index 0000000..f3b90c7
 +  /// Register an imported font at runtime so it can be used by family name.
 +  static Future<void> registerFont(String family, Uint8List bytes) async {
 +    final loader = FontLoader(family);
-+    loader.addFont(ByteData.sublistView(bytes));
++    loader.addFont(Future.value(ByteData.sublistView(bytes)));
 +    await loader.load();
 +  }
 +
@@ -302,7 +302,7 @@ index 0000000..b60d169
 +  static List<BeautifyFont> all() => [...arabic, ...latin];
 +}
 diff --git a/lib/pages/editor/editor.dart b/lib/pages/editor/editor.dart
-index 0331164..a390e29 100644
+index 0331164..4d276ba 100644
 --- a/lib/pages/editor/editor.dart
 +++ b/lib/pages/editor/editor.dart
 @@ -36,6 +36,7 @@ import 'package:saber/data/editor/editor_exporter.dart';
@@ -320,7 +320,7 @@ index 0331164..a390e29 100644
 +  /// If handwriting beautification is enabled, recognize [stroke] and replace
 +  /// it with rendered text in-place. Best-effort: on any failure the original
 +  /// stroke is left untouched.
-+  Future<void> _beautifyStroke(Page page, Stroke stroke) async {
++  Future<void> _beautifyStroke(EditorPage page, Stroke stroke) async {
 +    try {
 +      final languageCode = stows.beautifyLanguage.value;
 +      final text = await BeautifyEngine.recognize([stroke], languageCode);
@@ -381,7 +381,7 @@ index 0331164..a390e29 100644
        } else if (currentTool is Eraser) {
          final erased = (currentTool as Eraser).onDragEnd();
 diff --git a/lib/pages/home/settings.dart b/lib/pages/home/settings.dart
-index 61c77ff..04a631e 100644
+index 61c77ff..27c8a77 100644
 --- a/lib/pages/home/settings.dart
 +++ b/lib/pages/home/settings.dart
 @@ -2,6 +2,7 @@ import 'dart:io';
@@ -407,12 +407,12 @@ index 61c77ff..04a631e 100644
  
 +  /// Import a .ttf/.otf font file, register it at runtime, and remember it.
 +  Future<void> _importBeautifyFont() async {
-+    final result = await FilePicker.platform.pickFiles(
++    final files = await FilePicker.pickFiles(
 +      type: FileType.custom,
 +      allowedExtensions: const ['ttf', 'otf'],
 +    );
-+    if (result == null || result.files.isEmpty) return;
-+    final file = result.files.first;
++    if (files.isEmpty) return;
++    final file = files.first;
 +    final bytes = await file.bytes;
 +    if (bytes == null || bytes.isEmpty) return;
 +    final family = file.name.replaceAll(RegExp(r'\.(ttf|otf)$'), '');
