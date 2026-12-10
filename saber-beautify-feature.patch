@@ -35,10 +35,10 @@ index 2aa7648..3f7eee8 100644
      false,
 diff --git a/lib/font_beautify/beautify_engine.dart b/lib/font_beautify/beautify_engine.dart
 new file mode 100644
-index 0000000..7b36b2e
+index 0000000..00b98fa
 --- /dev/null
 +++ b/lib/font_beautify/beautify_engine.dart
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,208 @@
 +import 'dart:convert';
 +import 'dart:math' as math;
 +import 'dart:typed_data';
@@ -124,6 +124,41 @@ index 0000000..7b36b2e
 +    final maxY =
 +        allPoints.map((p) => p.y).reduce((a, b) => a > b ? a : b) + padding;
 +    return Rect.fromLTRB(minX, minY, maxX, maxY);
++  }
++
++  /// Group [strokes] into clusters by spatial proximity. Strokes whose
++  /// bounding boxes are close (gap below [maxGap]) belong to the same cluster,
++  /// so a word written across multiple strokes is recognized as one unit,
++  /// while separate words far apart become separate clusters.
++  static List<List<saber.Stroke>> groupStrokes(
++      List<saber.Stroke> strokes, [double maxGap = 48.0]) {
++    final groups = <List<saber.Stroke>>[];
++    if (strokes.isEmpty) return groups;
++
++    var current = <saber.Stroke>[strokes.first];
++    var currentBox = strokeBounds([strokes.first]);
++    for (int i = 1; i < strokes.length; i++) {
++      final stroke = strokes[i];
++      final box = strokeBounds([stroke]);
++      final gap = _gapBetween(currentBox, box);
++      if (gap <= maxGap) {
++        current.add(stroke);
++        currentBox = currentBox.expand(box);
++      } else {
++        groups.add(current);
++        current = [stroke];
++        currentBox = box;
++      }
++    }
++    groups.add(current);
++    return groups;
++  }
++
++  /// Minimum distance between two rects (0 if they overlap or touch).
++  static double _gapBetween(Rect a, Rect b) {
++    final dx = math.max(0, math.max(a.left - b.right, b.left - a.right));
++    final dy = math.max(0, math.max(a.top - b.bottom, b.top - a.bottom));
++    return math.sqrt(dx * dx + dy * dy);
 +  }
 +
 +  /// Render [text] into a transparent PNG sized to fit [targetSize], using
@@ -214,10 +249,10 @@ index 0000000..7b36b2e
 +}
 diff --git a/lib/font_beautify/beautify_fonts.dart b/lib/font_beautify/beautify_fonts.dart
 new file mode 100644
-index 0000000..b60d169
+index 0000000..f2fe7eb
 --- /dev/null
 +++ b/lib/font_beautify/beautify_fonts.dart
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,86 @@
 +import 'package:flutter/material.dart';
 +import 'package:google_fonts/google_fonts.dart';
 +
@@ -249,9 +284,10 @@ index 0000000..b60d169
 +    );
 +  }
 +
-+  /// Resolves the family to a Google Fonts style so the font is loaded and
-+  /// registered. Falls back to the default text style for unknown families
-+  /// (e.g. imported fonts registered at runtime).
++  /// Resolves the family to a text style so the font is loaded and registered.
++  /// Known Google Fonts are loaded via the google_fonts API; any other family
++  /// (e.g. an imported font registered at runtime with FontLoader) is used
++  /// directly by its family name.
 +  TextStyle _baseStyle() {
 +    switch (family) {
 +      case 'Amiri':
@@ -271,7 +307,9 @@ index 0000000..b60d169
 +      case 'Permanent Marker':
 +        return GoogleFonts.permanentMarker();
 +      default:
-+        return const TextStyle();
++        // Imported fonts registered at runtime via FontLoader, or any other
++        // family: use the family name directly.
++        return TextStyle(fontFamily: family);
 +    }
 +  }
 +}
@@ -302,7 +340,7 @@ index 0000000..b60d169
 +  static List<BeautifyFont> all() => [...arabic, ...latin];
 +}
 diff --git a/lib/pages/editor/editor.dart b/lib/pages/editor/editor.dart
-index 0331164..57ab504 100644
+index 0331164..c43bb96 100644
 --- a/lib/pages/editor/editor.dart
 +++ b/lib/pages/editor/editor.dart
 @@ -36,6 +36,7 @@ import 'package:saber/data/editor/editor_exporter.dart';
@@ -324,7 +362,7 @@ index 0331164..57ab504 100644
    ValueNotifier<QuillStruct?> quillFocus = ValueNotifier(null);
  
    /// The last non-Eraser [currentTool] value.
-@@ -707,6 +712,88 @@ class EditorState extends State<Editor> {
+@@ -707,6 +712,90 @@ class EditorState extends State<Editor> {
      return true;
    }
  
@@ -335,10 +373,11 @@ index 0331164..57ab504 100644
 +    _pendingBeautify.add((page, stroke));
 +    _beautifyTimer?.cancel();
 +    _beautifyTimer =
-+        Timer(const Duration(milliseconds: 700), _runBeautify);
++        Timer(const Duration(milliseconds: 1000), _runBeautify);
 +  }
 +
-+  /// Process all queued strokes: recognize each page's strokes together and
++  /// Process all queued strokes: recognize strokes grouped by proximity (so a
++  /// word written across multiple strokes is recognized as one unit) and
 +  /// replace the ink with rendered text in-place. Best-effort: on any failure
 +  /// the original strokes are left untouched.
 +  Future<void> _runBeautify() async {
@@ -352,8 +391,7 @@ index 0331164..57ab504 100644
 +      final direction = isArabic ? TextDirection.rtl : TextDirection.ltr;
 +      final fontFamily = stows.beautifyFontFamily.value;
 +
-+      // Group strokes by page so a word spread across strokes is recognized
-+      // together as one unit.
++      // Group strokes by page, then by spatial proximity within each page.
 +      final byPage = <int, List<Stroke>>{};
 +      for (final (_, stroke) in pending) {
 +        byPage.putIfAbsent(stroke.pageIndex, () => []).add(stroke);
@@ -364,46 +402,48 @@ index 0331164..57ab504 100644
 +        final strokes = entry.value;
 +        if (pageIndex < 0 || pageIndex >= coreInfo.pages.length) continue;
 +
-+        final text = await BeautifyEngine.recognize(strokes, languageCode);
-+        if (text.trim().isEmpty) continue;
++        for (final group in BeautifyEngine.groupStrokes(strokes)) {
++          final text = await BeautifyEngine.recognize(group, languageCode);
++          if (text.trim().isEmpty) continue;
 +
-+        final bounds = BeautifyEngine.strokeBounds(strokes);
-+        if (bounds.isEmpty) continue;
-+        final inkColor = strokes.first.color;
++          final bounds = BeautifyEngine.strokeBounds(group);
++          if (bounds.isEmpty) continue;
++          final inkColor = group.first.color;
 +
-+        final pngBytes = await BeautifyEngine.renderTextPng(
-+          text: text,
-+          fontFamily: fontFamily,
-+          textDirection: direction,
-+          color: inkColor,
-+          targetSize: bounds.size,
-+        );
-+
-+        if (!mounted) return;
-+        setState(() {
-+          final page = coreInfo.pages[pageIndex];
-+          for (final stroke in strokes) {
-+            page.strokes.remove(stroke);
-+          }
-+          final image = PngEditorImage(
-+            id: coreInfo.nextImageId++,
-+            extension: '.png',
-+            imageProvider: MemoryImage(pngBytes),
-+            pageIndex: pageIndex,
-+            pageSize: page.size,
-+            dstRect: bounds,
-+            naturalSize: bounds.size,
-+            onMoveImage: onMoveImage,
-+            onDeleteImage: onDeleteImage,
-+            onMiscChange: autosaveAfterDelay,
-+            onLoad: () => setState(() {}),
-+            assetCache: coreInfo.assetCache,
++          final pngBytes = await BeautifyEngine.renderTextPng(
++            text: text,
++            fontFamily: fontFamily,
++            textDirection: direction,
++            color: inkColor,
++            targetSize: bounds.size,
 +          );
-+          page.images.add(image);
-+          history.recordChange(HistoricDelete(strokes: strokes, images: const []));
-+          history.recordChange(HistoricAdd(strokes: const [], images: [image]));
-+          autosaveAfterDelay();
-+        });
++
++          if (!mounted) return;
++          setState(() {
++            final page = coreInfo.pages[pageIndex];
++            for (final stroke in group) {
++              page.strokes.remove(stroke);
++            }
++            final image = PngEditorImage(
++              id: coreInfo.nextImageId++,
++              extension: '.png',
++              imageProvider: MemoryImage(pngBytes),
++              pageIndex: pageIndex,
++              pageSize: page.size,
++              dstRect: bounds,
++              naturalSize: bounds.size,
++              onMoveImage: onMoveImage,
++              onDeleteImage: onDeleteImage,
++              onMiscChange: autosaveAfterDelay,
++              onLoad: () => setState(() {}),
++              assetCache: coreInfo.assetCache,
++            );
++            page.images.add(image);
++            history.recordChange(HistoricDelete(strokes: group, images: const []));
++            history.recordChange(HistoricAdd(strokes: const [], images: [image]));
++            autosaveAfterDelay();
++          });
++        }
 +      }
 +    } catch (_) {
 +      // Beautification is best-effort; keep the original strokes on failure.
@@ -413,7 +453,7 @@ index 0331164..57ab504 100644
    void selectionOffsetPage(Select select, int pageOffset) {
      final int oldPage = select.selectResult.pageIndex;
      final int newPage = select.selectResult.pageIndex + pageOffset;
-@@ -750,6 +837,9 @@ class EditorState extends State<Editor> {
+@@ -750,6 +839,9 @@ class EditorState extends State<Editor> {
  
          createPage(newStroke.pageIndex);
          page.insertStroke(newStroke);
@@ -423,7 +463,7 @@ index 0331164..57ab504 100644
          history.recordChange(HistoricAdd(strokes: [newStroke], images: []));
        } else if (currentTool is Eraser) {
          final erased = (currentTool as Eraser).onDragEnd();
-@@ -2108,6 +2198,8 @@ class EditorState extends State<Editor> {
+@@ -2108,6 +2200,8 @@ class EditorState extends State<Editor> {
      _delayedSaveTimer?.cancel();
      _watchServerTimer?.cancel();
      _lastSeenPointerCountTimer?.cancel();
@@ -433,7 +473,7 @@ index 0331164..57ab504 100644
      _removeKeybindings();
  
 diff --git a/lib/pages/home/settings.dart b/lib/pages/home/settings.dart
-index 61c77ff..df5306c 100644
+index 61c77ff..ea6f961 100644
 --- a/lib/pages/home/settings.dart
 +++ b/lib/pages/home/settings.dart
 @@ -2,6 +2,7 @@ import 'dart:io';
@@ -453,35 +493,48 @@ index 61c77ff..df5306c 100644
  import 'package:saber/i18n/strings.g.dart';
  import 'package:stow/stow.dart';
  
-@@ -109,6 +112,27 @@ class _SettingsPageState extends State<SettingsPage> {
+@@ -109,6 +112,40 @@ class _SettingsPageState extends State<SettingsPage> {
      setState(() {});
    }
  
 +  /// Import a .ttf/.otf font file, register it at runtime, and remember it.
 +  Future<void> _importBeautifyFont() async {
-+    final files = await FilePicker.pickFiles(
-+      type: FileType.custom,
-+      allowedExtensions: const ['ttf', 'otf'],
-+    );
-+    if (files.isEmpty) return;
-+    final file = files.first;
-+    final bytes = await file.readAsBytes();
-+    if (bytes.isEmpty) return;
-+    final family = file.name.replaceAll(RegExp(r'\.(ttf|otf)$'), '');
-+    if (family.isEmpty) return;
-+    await BeautifyEngine.registerFont(family, bytes);
-+    final imported = BeautifyEngine.parseImportedFonts(
-+        stows.beautifyImportedFonts.value);
-+    imported.add({'family': family, 'path': file.path ?? ''});
-+    stows.beautifyImportedFonts.value =
-+        BeautifyEngine.encodeImportedFonts(imported);
-+    setState(() {});
++    try {
++      final files = await FilePicker.pickFiles(
++        type: FileType.custom,
++        allowedExtensions: const ['ttf', 'otf'],
++      );
++      if (files.isEmpty) return;
++      final file = files.first;
++      final bytes = await file.readAsBytes();
++      if (bytes.isEmpty) return;
++      final family = file.name.replaceAll(RegExp(r'\.(ttf|otf)$'), '');
++      if (family.isEmpty) return;
++      await BeautifyEngine.registerFont(family, bytes);
++      final imported = BeautifyEngine.parseImportedFonts(
++          stows.beautifyImportedFonts.value);
++      imported.add({'family': family, 'path': file.path ?? ''});
++      stows.beautifyImportedFonts.value =
++          BeautifyEngine.encodeImportedFonts(imported);
++      setState(() {});
++      if (mounted) {
++        ScaffoldMessenger.of(context).showSnackBar(
++          SnackBar(content: Text('تم إضافة الخط: $family')),
++        );
++      }
++    } catch (e) {
++      if (mounted) {
++        ScaffoldMessenger.of(context).showSnackBar(
++          SnackBar(content: Text('تعذّر إضافة الخط: $e')),
++        );
++      }
++    }
 +  }
 +
    // In tests, pretend the current platform is the defaultTargetPlatform
    bool get usesCupertinoByDefault =>
        switch (isThisATest ? platform : defaultTargetPlatform) {
-@@ -366,6 +390,64 @@ class _SettingsPageState extends State<SettingsPage> {
+@@ -366,6 +403,64 @@ class _SettingsPageState extends State<SettingsPage> {
                    icon: FontAwesomeIcons.eraser,
                    pref: stows.disableEraserAfterUse,
                  ),
