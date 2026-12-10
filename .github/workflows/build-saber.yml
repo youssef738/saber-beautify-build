@@ -3,18 +3,14 @@ name: Build Saber Beautify APK
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     steps:
-      - name: Check out this repository (patch file)
+      - name: Checkout this repo
         uses: actions/checkout@v4
 
-      - name: Check out the pinned Saber source
+      - name: Checkout Saber
         uses: actions/checkout@v4
         with:
           repository: saber-notes/saber
@@ -30,41 +26,42 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.0'
           channel: stable
-          cache: true
+          flutter-version: '3.47.0'
 
-      - name: Free runner disk space for Android and Rust builds
+      - name: Free disk space
         run: |
-          df -h
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/share/boost
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
-          sudo rm -rf /usr/local/lib/android/sdk/system-images
-          sudo rm -rf /usr/local/lib/android/sdk/emulator
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
           df -h
 
-      - name: Apply the feature patch
-        run: git -C saber-source apply --check "$GITHUB_WORKSPACE/saber-beautify-feature.patch" && git -C saber-source apply "$GITHUB_WORKSPACE/saber-beautify-feature.patch"
+      - name: Apply patch
+        run: |
+          git -C saber-source apply --check "$GITHUB_WORKSPACE/saber-beautify-feature.patch"
+          git -C saber-source apply "$GITHUB_WORKSPACE/saber-beautify-feature.patch"
 
-      - name: Resolve dependencies
+      - name: Fix expand and show the line
+        run: |
+          F=saber-source/lib/font_beautify/beautify_engine.dart
+          echo "--- before ---"
+          grep -n "currentBox" "$F" || true
+          sed -i 's/currentBox\.expand(box)/currentBox.expandToInclude(box)/' "$F"
+          echo "--- after ---"
+          grep -n "currentBox" "$F" || true
+
+      - name: Flutter pub get
         working-directory: saber-source
         run: flutter pub get
 
-      - name: Build release APK (ARM64) with retries
+      - name: Build APK
         working-directory: saber-source
-        timeout-minutes: 60
-        env:
-          GRADLE_OPTS: "-Dorg.gradle.vfs.watch=false -Dorg.gradle.internal.repository.max.tentatives=10 -Dorg.gradle.internal.repository.initial.backoff=500"
         run: |
           for attempt in 1 2 3 4; do
-            echo "=== Gradle build attempt $attempt/4 ==="
+            echo "=== Build attempt $attempt/4 ==="
             if flutter build apk --release --target-platform android-arm64; then
-              echo "=== BUILD SUCCEEDED ==="
               exit 0
             fi
-            echo "=== Attempt $attempt failed, waiting before retry... ==="
-            sleep $((attempt * 30))
+            echo "=== Attempt $attempt failed, waiting before retry ==="
+            sleep 20
           done
           echo "=== ALL ATTEMPTS FAILED ==="
           exit 1
@@ -74,5 +71,4 @@ jobs:
         with:
           name: saber-beautify-apk
           path: saber-source/build/app/outputs/flutter-apk/app-release.apk
-          if-no-files-found: error
           retention-days: 7
