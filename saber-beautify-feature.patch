@@ -35,10 +35,10 @@ index 2aa7648..3f7eee8 100644
      false,
 diff --git a/lib/font_beautify/beautify_engine.dart b/lib/font_beautify/beautify_engine.dart
 new file mode 100644
-index 0000000..00b98fa
+index 0000000..6300280
 --- /dev/null
 +++ b/lib/font_beautify/beautify_engine.dart
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,213 @@
 +import 'dart:convert';
 +import 'dart:math' as math;
 +import 'dart:typed_data';
@@ -143,7 +143,12 @@ index 0000000..00b98fa
 +      final gap = _gapBetween(currentBox, box);
 +      if (gap <= maxGap) {
 +        current.add(stroke);
-+        currentBox = currentBox.expand(box);
++        currentBox = Rect.fromLTRB(
++          math.min(currentBox.left, box.left),
++          math.min(currentBox.top, box.top),
++          math.max(currentBox.right, box.right),
++          math.max(currentBox.bottom, box.bottom),
++        );
 +      } else {
 +        groups.add(current);
 +        current = [stroke];
